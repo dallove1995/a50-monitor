@@ -1,7 +1,8 @@
 name: a50-monitor
 
-# 这个文件必须放在仓库的 .github/workflows/a50.yml 位置
-# 每 5 分钟自动跑一次；也可以手动 Run workflow，mode 选 test 发测试消息
+# 放在仓库的 .github/workflows/a50.yml
+# 每 5 分钟自动跑；也能手动 Run workflow，mode 选 test 发测试消息
+# 所有 run 都是单行，粘贴时换行被吞也不影响
 
 on:
   schedule:
@@ -27,13 +28,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-
       - name: 采样并推送
         env:
           WECOM_KEY: ${{ secrets.WECOM_KEY }}
           RUN_MODE: ${{ github.event.inputs.mode || 'once' }}
         run: python3 a50_monitor.py --"$RUN_MODE"
-
       - name: 保存历史数据
         if: ${{ github.event.inputs.mode != 'test' }}
-        run: | mkdir -p data git config user.name "a50-bot" git config user.email "a50-bot@users.noreply.github.com" git add -A data if git diff --cached --quiet; then echo "没有新数据" else git commit -m "data: $(date -u +%Y-%m-%dT%H:%MZ)" git push || echo "::warning::推送失败，请在 Settings→Actions→General→Workflow permissions 选 Read and write" fi
+        run: 'mkdir -p data; git config user.name "a50-bot"; git config user.email "a50-bot@users.noreply.github.com"; git add -A data; if git diff --cached --quiet; then echo "没有新数据"; else git commit -m "data $(date -u +%Y-%m-%dT%H%MZ)"; git push || echo "::warning::推送失败，请检查 Workflow permissions 是否设为 Read and write"; fi'
