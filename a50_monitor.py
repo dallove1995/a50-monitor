@@ -63,6 +63,14 @@ DEFAULTS = {
     "m5_window_sec": 300,
     "m5_tolerance_sec": 180,
     "m5_cooldown_min": 15,
+    # 当日累计涨跌幅档位：每档每天只提醒一次（抓缓慢单边）
+    "day_tiers": [0.5, 0.75, 1.0, 1.5, 2.0],
+    # 中长窗口累计变动（秒, 百分比），采样间隔被拉长时也能用
+    "windows": [
+        {"seconds": 3600, "pct": 0.3},
+        {"seconds": 7200, "pct": 0.5},
+    ],
+    "window_cooldown_min": 45,
     # 旧的价位 / 涨跌幅阈值，默认关闭
     "upper": None,
     "lower": None,
@@ -222,12 +230,32 @@ def find_ref(history: list[dict], target: datetime, tol_sec: float) -> dict | No
     return best
 
 
-def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: float) -> list[dict]:
+def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: float,
+           st: dict | None = None) -> list[dict]:
     """返回本次触发的信号列表。每个信号：kind / title / detail / cooldown / dir。"""
     if age_min > float(cfg["stale_after_min"]):
         return []
 
+    st = st or {}
     signals: list[dict] = []
+
+    # 0) 当日累计涨跌幅档位（缓慢单边也能抓到；每档每天只报一次）
+    done = set(st.get("day_tiers_done") or [])
+    day = q["quote_date"]
+    for tier in sorted(float(x) for x in (cfg.get("day_tiers") or [])):
+        for direction, signed in (("down", -1.0), ("up", 1.0)):
+            if signed * q["pct"] < tier - 1e-9:
+                continue
+            key = "%s|%s|%.2f" % (day, direction, tier)
+            if key in done:
+                continue
+            signals.append({
+                "kind": "tier_%s_%.2f" % (direction, tier), "dir": direction, "cooldown": 0,
+                "day_key": key,
+                "title": "当日%s至 %.2f%%" % ("跌" if direction == "down" else "涨", tier),
+                "detail": "当日涨跌幅已达 %+.2f%%，跨过 %.2f%% 档（昨结 %.2f，现价 %.2f）"
+                          % (q["pct"], tier, q["prev_settle"], q["last"]),
+            })
 
     # 1) 翻红 / 翻绿：与上一个采样点的涨跌幅符号比较
     prev = history[-1] if history else None
@@ -267,6 +295,30 @@ def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: floa
                     "title": "5分钟急跌 %.2f%%" % move,
                     "detail": "%d 秒内从 %.2f 跌到 %.2f（%.2f%%）" % (span, ref["_last"], q["last"], move),
                 })
+
+    # 2.5) 中长窗口累计变动（采样稀疏时的主要抓手）
+    for w in (cfg.get("windows") or []):
+        sec = float(w["seconds"])
+        pct = float(w["pct"])
+        tol = max(600.0, min(2700.0, sec * 0.5))
+        ref = find_ref(history, now - timedelta(seconds=sec), tol)
+        if ref is None:
+            continue
+        move = (q["last"] / ref["_last"] - 1.0) * 100.0 if ref["_last"] else 0.0
+        mins = int(sec // 60)
+        span = int((now - ref["_ts"]).total_seconds() // 60)
+        if move >= pct:
+            signals.append({
+                "kind": "win%d_up" % mins, "dir": "up", "cooldown": cfg["window_cooldown_min"],
+                "title": "约%d分钟累计 +%.2f%%" % (span, move),
+                "detail": "约 %d 分钟前 %.2f → 现在 %.2f（+%.2f%%）" % (span, ref["_last"], q["last"], move),
+            })
+        elif move <= -pct:
+            signals.append({
+                "kind": "win%d_down" % mins, "dir": "down", "cooldown": cfg["window_cooldown_min"],
+                "title": "约%d分钟累计 %.2f%%" % (span, move),
+                "detail": "约 %d 分钟前 %.2f → 现在 %.2f（%.2f%%）" % (span, ref["_last"], q["last"], move),
+            })
 
     # 3) 可选价位 / 涨跌幅阈值（默认关闭）
     if cfg.get("upper") is not None and q["last"] >= float(cfg["upper"]):
@@ -326,6 +378,21 @@ def gate(signals: list[dict], st: dict, cfg: dict, now: datetime, channels: list
 # ---------------------------------------------------------------- 消息
 
 
+def rules_text(cfg: dict) -> str:
+    """把当前启用的规则拼成一句话，放进推送正文。"""
+    parts = []
+    if cfg.get("flip_alert"):
+        parts.append("翻红/翻绿变号")
+    if cfg.get("m5_pct"):
+        parts.append("5分钟≥%.2f%%" % float(cfg["m5_pct"]))
+    for w in (cfg.get("windows") or []):
+        parts.append("%d分钟≥%.2f%%" % (int(float(w["seconds"]) // 60), float(w["pct"])))
+    tiers = cfg.get("day_tiers") or []
+    if tiers:
+        parts.append("当日" + "/".join("%.2f%%" % float(t) for t in tiers))
+    return "规则：" + "、".join(parts) if parts else "规则：未启用"
+
+
 def format_bodies(signals: list[dict], q: dict, cfg: dict) -> tuple[str, str, str]:
     """返回 (标题, Server酱正文, 企业微信markdown正文)。"""
     head = signals[0]["title"] if len(signals) == 1 else "%s 等 %d 项触发" % (signals[0]["title"], len(signals))
@@ -348,7 +415,7 @@ def format_bodies(signals: list[dict], q: dict, cfg: dict) -> tuple[str, str, st
         "- 今开 / 昨结：%.2f / %.2f" % (q["open"], q["prev_settle"]),
         "- 持仓 / 成交：%.0f / %.0f" % (q["position"], q["volume"]),
         "",
-        "规则：翻红/翻绿（相对昨结算变号）、5 分钟内涨跌 ≥ %.2f%%" % float(cfg["m5_pct"]),
+        rules_text(cfg),
         "数据源：新浪外盘期货 hf_CHA50CFD",
     ]
     body = "\n".join(lines)
@@ -369,7 +436,7 @@ def format_bodies(signals: list[dict], q: dict, cfg: dict) -> tuple[str, str, st
         "最高/最低 %.2f / %.2f　今开/昨结 %.2f / %.2f" % (q["high"], q["low"], q["open"], q["prev_settle"]),
         "持仓 %.0f　成交 %.0f" % (q["position"], q["volume"]),
         "",
-        "规则：翻红/翻绿变号、5 分钟涨跌 ≥ %.2f%%" % float(cfg["m5_pct"]),
+        rules_text(cfg),
     ]
     w_body = "\n".join(w_lines)
     if len(w_body.encode("utf-8")) > WECOM_LIMIT_BYTES:
@@ -482,8 +549,8 @@ def sample_once(cfg: dict, dry_run: bool = False) -> dict:
     history = read_rows(cfg["csv_path"])
     channels = active_channels(cfg)
 
-    signals = [] if stale else detect(q, cfg, now, history, age)
     st = load_state(cfg["state_path"])
+    signals = [] if stale else detect(q, cfg, now, history, age, st)
     kept, dropped = ([], []) if stale else gate(signals, st, cfg, now, channels)
 
     append_csv(cfg["csv_path"], {
@@ -512,6 +579,10 @@ def sample_once(cfg: dict, dry_run: bool = False) -> dict:
                 st["last_push_ts"] = now.strftime("%Y-%m-%d %H:%M:%S")
                 for s in kept:
                     st["kind_last_ts"][s["kind"]] = now.strftime("%Y-%m-%d %H:%M:%S")
+                keys = {k for k in (st.get("day_tiers_done") or [])
+                        if k.split("|")[0] == q["quote_date"]}
+                keys |= {s["day_key"] for s in kept if s.get("day_key")}
+                st["day_tiers_done"] = sorted(keys)
     if stale:
         log("行情已 %d 分钟未更新，视为休市/停更，只记录" % age)
     save_state(cfg["state_path"], st)
