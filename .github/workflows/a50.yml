@@ -1,8 +1,8 @@
 name: a50-monitor
 
-# 放在仓库的 .github/workflows/a50.yml
-# 每 5 分钟自动跑；也能手动 Run workflow，mode 选 test 发测试消息
-# 所有 run 都是单行，粘贴时换行被吞也不影响
+# 【自循环版】放到仓库的 .github/workflows/a50.yml（覆盖旧的那份）
+# 一次运行连续采样约 5.5 小时（每 ~5 分钟一次），结束时 GitHub 会把排队中的下一次运行接上
+# 全部 run 都是单行命令，粘贴时换行被吞也不影响
 
 on:
   schedule:
@@ -25,14 +25,16 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
-      - name: 采样并推送
+      - name: 测试通道
+        if: ${{ github.event.inputs.mode == 'test' }}
         env:
           WECOM_KEY: ${{ secrets.WECOM_KEY }}
-          RUN_MODE: ${{ github.event.inputs.mode || 'once' }}
-        run: python3 a50_monitor.py --"$RUN_MODE"
-      - name: 保存历史数据
+        run: 'python3 a50_monitor.py --test'
+      - name: 循环采样 5.5 小时
         if: ${{ github.event.inputs.mode != 'test' }}
-        run: 'mkdir -p data; git config user.name "a50-bot"; git config user.email "a50-bot@users.noreply.github.com"; git add -A data; if git diff --cached --quiet; then echo "没有新数据"; else git commit -m "data $(date -u +%Y-%m-%dT%H%MZ)"; git push || echo "::warning::推送失败，请检查 Workflow permissions 是否设为 Read and write"; fi'
+        env:
+          WECOM_KEY: ${{ secrets.WECOM_KEY }}
+        run: 'git config user.name "a50-bot"; git config user.email "a50-bot@users.noreply.github.com"; for i in $(seq 1 64); do python3 a50_monitor.py --once || true; git add -A data; if git diff --cached --quiet; then echo "无新数据"; else git commit -m "data $(date -u +%Y-%m-%dT%H%MZ)"; git pull --rebase --autostash origin main || true; git push || true; fi; sleep 270; done'
