@@ -13,6 +13,7 @@
 推送通道（channels 指定，可同时开）：
   - wecom      企业微信群机器人，条数不限（每分钟 20 条上限，远够用）
   - serverchan Server酱，免费版每天 5 条，受 max_push_per_day 约束
+  - wechat     微信 ClawBot（DSH 桥接的 iLink bot），需要 WECHAT_BOT_TOKEN / WECHAT_TO_USER
 
 用法：
   python3 a50_monitor.py --once            # 采一次样（云端 cron 用这个）
@@ -27,13 +28,16 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import json
 import os
+import secrets
 import sys
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 
 TZ = timezone(timedelta(hours=8))  # 北京时间
@@ -41,6 +45,10 @@ SINA_URL = "https://hq.sinajs.cn/list={symbol}"
 SERVERCHAN_URL = "https://sctapi.ftqq.com/{key}.send"
 WECOM_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
 WECOM_LIMIT_BYTES = 4000  # 企业微信 markdown 上限 4096 字节，留余量
+WECHAT_DEFAULT_BASE = "https://ilinkai.weixin.qq.com"
+WECHAT_APP_ID = "bot"
+WECHAT_CLIENT_VERSION = 1293  # 0.5.13 -> 0x00050d
+WECHAT_LIMIT_CHARS = 1500
 
 FIELDS = [
     "ts_iso", "quote_date", "quote_time", "last", "high", "low", "open",
@@ -55,6 +63,10 @@ DEFAULTS = {
     "wecom_webhook": "",
     "sc_key": "",
     "serverchan_max_per_day": 5,
+    # 微信 ClawBot（iLink bot）：token 放 GitHub Secret，不要写进仓库
+    "wechat_bot_token": "",
+    "wechat_to_user": "",
+    "wechat_base_url": WECHAT_DEFAULT_BASE,
     # 翻红 / 翻绿
     "flip_alert": True,
     "flip_cooldown_min": 5,
@@ -98,6 +110,9 @@ def load_config(path: str) -> dict:
         cfg["serverchan_max_per_day"] = cfg["max_push_per_day"]
     cfg["wecom_key"] = os.environ.get("WECOM_KEY") or cfg.get("wecom_key", "")
     cfg["sc_key"] = os.environ.get("SCKEY") or cfg.get("sc_key", "")
+    cfg["wechat_bot_token"] = (os.environ.get("WECHAT_BOT_TOKEN") or cfg.get("wechat_bot_token", "")).strip()
+    cfg["wechat_to_user"] = (os.environ.get("WECHAT_TO_USER") or cfg.get("wechat_to_user", "")).strip()
+    cfg["wechat_base_url"] = (os.environ.get("WECHAT_BASE_URL") or cfg.get("wechat_base_url") or WECHAT_DEFAULT_BASE).rstrip("/")
     return cfg
 
 
@@ -246,7 +261,8 @@ def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: floa
         for direction, signed in (("down", -1.0), ("up", 1.0)):
             if signed * q["pct"] < tier - 1e-9:
                 continue
-            key = "%s|%s|%.2f" % (day, direction, tier)
+            # 昨结变了就是换了交易日（17:00 夜盘属于下一交易日），档位要重新计
+            key = "%s|%s|%.2f|%.2f" % (day, direction, tier, q["prev_settle"])
             if key in done:
                 continue
             signals.append({
@@ -262,17 +278,25 @@ def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: floa
     if cfg.get("flip_alert") and prev is not None:
         prev_age = (now - prev["_ts"]).total_seconds() / 60.0
         if prev_age <= float(cfg["stale_after_min"]):
-            before, cur = prev["_pct"], q["pct"]
-            if before <= 0 < cur:
-                signals.append({
-                    "kind": "flip_up", "dir": "up", "cooldown": cfg["flip_cooldown_min"],
-                    "title": "翻红", "detail": "涨跌幅由 %+.2f%% 转为 %+.2f%%，由绿转红" % (before, cur),
-                })
-            elif before >= 0 > cur:
-                signals.append({
-                    "kind": "flip_down", "dir": "down", "cooldown": cfg["flip_cooldown_min"],
-                    "title": "翻绿", "detail": "涨跌幅由 %+.2f%% 转为 %+.2f%%，由红转绿" % (before, cur),
-                })
+            try:
+                prev_ps = float(prev.get("prev_settle") or 0.0)
+            except (TypeError, ValueError):
+                prev_ps = 0.0
+            same_settle = (not prev_ps) or abs(prev_ps - float(q["prev_settle"])) <= 1e-6
+            if not same_settle:
+                log("昨结已变化（换交易日），跳过翻红/翻绿比较")
+            else:
+                before, cur = prev["_pct"], q["pct"]
+                if before <= 0 < cur:
+                    signals.append({
+                        "kind": "flip_up", "dir": "up", "cooldown": cfg["flip_cooldown_min"],
+                        "title": "翻红", "detail": "涨跌幅由 %+.2f%% 转为 %+.2f%%，由绿转红" % (before, cur),
+                    })
+                elif before >= 0 > cur:
+                    signals.append({
+                        "kind": "flip_down", "dir": "down", "cooldown": cfg["flip_cooldown_min"],
+                        "title": "翻绿", "detail": "涨跌幅由 %+.2f%% 转为 %+.2f%%，由红转绿" % (before, cur),
+                    })
 
     # 2) 5 分钟斜率
     if cfg.get("m5_pct"):
@@ -346,6 +370,8 @@ def active_channels(cfg: dict) -> list[str]:
             out.append("wecom")
         elif ch == "serverchan" and cfg.get("sc_key"):
             out.append("serverchan")
+        elif ch == "wechat" and cfg.get("wechat_bot_token") and cfg.get("wechat_to_user"):
+            out.append("wechat")
     return out
 
 
@@ -477,6 +503,70 @@ def push_wecom(cfg: dict, title: str, body: str, dry_run: bool = False) -> bool:
         return False
 
 
+def plain_text(text: str) -> str:
+    """把 markdown 正文压成微信里可读的纯文本。"""
+    out = []
+    for line in text.splitlines():
+        line = line.replace("**", "").replace("`", "")
+        line = line.lstrip("> ").rstrip()
+        if line.startswith("#"):
+            line = line.lstrip("# ").strip()
+        out.append(line)
+    return "\n".join(out)
+
+
+def push_wechat(cfg: dict, title: str, body: str, dry_run: bool = False) -> bool:
+    token = cfg.get("wechat_bot_token", "")
+    to_user = cfg.get("wechat_to_user", "")
+    base = cfg.get("wechat_base_url") or WECHAT_DEFAULT_BASE
+    if not token or not to_user:
+        log("未配置微信 ClawBot（WECHAT_BOT_TOKEN / WECHAT_TO_USER），跳过")
+        return False
+    text = plain_text(title + "\n\n" + body).strip()
+    if len(text) > WECHAT_LIMIT_CHARS:
+        text = text[: WECHAT_LIMIT_CHARS - 10] + "\n…（已截断）"
+    if dry_run:
+        log("[dry-run][微信] %s" % text)
+        return True
+    uin = base64.b64encode(str(secrets.randbelow(2 ** 32)).encode("ascii")).decode("ascii")
+    payload = {
+        "msg": {
+            "from_user_id": "",
+            "to_user_id": to_user,
+            "client_id": "a50-monitor:%d-%s" % (int(time.time() * 1000), uuid.uuid4().hex[:8]),
+            "message_type": 2,
+            "message_state": 2,
+            "item_list": [{"type": 1, "text_item": {"text": text}}],
+            "context_token": "",
+            "run_id": "",
+        },
+        "base_info": {"channel_version": "0.5.13", "bot_agent": "a50-monitor"},
+    }
+    req = urllib.request.Request(
+        base + "/ilink/bot/sendmessage",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "AuthorizationType": "ilink_bot_token",
+            "Authorization": "Bearer %s" % token,
+            "X-WECHAT-UIN": uin,
+            "iLink-App-Id": WECHAT_APP_ID,
+            "iLink-App-ClientVersion": str(WECHAT_CLIENT_VERSION),
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            resp = json.loads(r.read().decode("utf-8", "replace"))
+        if int(resp.get("ret", 0) or 0) == 0:
+            log("微信推送成功：%s" % title)
+            return True
+        log("微信推送被拒：%s" % resp)
+        return False
+    except Exception as e:  # noqa: BLE001
+        log("微信推送异常：%s" % e)
+        return False
+
+
 def push_serverchan(cfg: dict, title: str, body: str, dry_run: bool = False) -> bool:
     key = cfg.get("sc_key", "")
     if not key:
@@ -511,6 +601,8 @@ def deliver(cfg: dict, signals: list[dict], q: dict, channels: list[str], dry_ru
         results["wecom"] = push_wecom(cfg, title, wc_body, dry_run)
     if "serverchan" in channels:
         results["serverchan"] = push_serverchan(cfg, title, sc_body, dry_run)
+    if "wechat" in channels:
+        results["wechat"] = push_wechat(cfg, title, sc_body, dry_run)
     ok = any(results.values())
     if not ok and results:
         log("全部通道推送失败，下个周期会重试")
@@ -524,7 +616,7 @@ def test_channels(cfg: dict, dry_run: bool = False) -> int:
     """发一条测试消息，用来确认 Webhook / SendKey 配对了。"""
     channels = active_channels(cfg)
     if not channels:
-        log("没有可用通道：检查 channels、wecom_key/WECOM_KEY、sc_key/SCKEY")
+        log("没有可用通道：检查 channels、wecom_key/WECOM_KEY、sc_key/SCKEY、WECHAT_BOT_TOKEN/WECHAT_TO_USER")
         return 1
     try:
         q = parse_quote(fetch_quote(cfg["symbol"]))
@@ -579,8 +671,9 @@ def sample_once(cfg: dict, dry_run: bool = False) -> dict:
                 st["last_push_ts"] = now.strftime("%Y-%m-%d %H:%M:%S")
                 for s in kept:
                     st["kind_last_ts"][s["kind"]] = now.strftime("%Y-%m-%d %H:%M:%S")
+                settle_s = "%.2f" % q["prev_settle"]
                 keys = {k for k in (st.get("day_tiers_done") or [])
-                        if k.split("|")[0] == q["quote_date"]}
+                        if k.split("|")[0] == q["quote_date"] or k.split("|")[-1] == settle_s}
                 keys |= {s["day_key"] for s in kept if s.get("day_key")}
                 st["day_tiers_done"] = sorted(keys)
     if stale:
