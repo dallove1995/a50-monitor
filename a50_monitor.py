@@ -45,6 +45,8 @@ TZ = timezone(timedelta(hours=8))  # 北京时间
 SINA_URL = "https://hq.sinajs.cn/list={symbol}"
 MINLINE_URL = ("https://stock.finance.sina.com.cn/futures/api/jsonp.php/var%20t=/"
                 "GlobalFuturesService.getGlobalFuturesMinLine?symbol={sym}")
+FX_MINLINE_URL = ("https://vip.stock.finance.sina.com.cn/forex/api/jsonp.php/var%20t=/"
+                  "NewForexService.getMinKline?symbol={sym}&scale=5&datalen=60")
 SERVERCHAN_URL = "https://sctapi.ftqq.com/{key}.send"
 WECOM_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
 WECOM_LIMIT_BYTES = 4000  # 企业微信 markdown 上限 4096 字节，留余量
@@ -75,6 +77,27 @@ DEFAULTS = {
     "flip_cooldown_min": 5,
     # 用分钟线补抓两次采样之间的短暂翻红/翻绿（失败时自动退回采样点比较）
     "flip_minute_bars": True,
+    # 外盘先行：纳指期货 / 离岸人民币急动而 A50 未跟上
+    "ext_lead": True,
+    "ext_assets": [
+        {"symbol": "hf_NQ", "name": "纳指期货", "m5_pct": 0.3, "invert": False},
+        {"symbol": "fx_susdcnh", "name": "离岸人民币", "m5_pct": 0.06, "invert": True},
+    ],
+    "ext_follow_pct": 0.05,
+    "ext_cooldown_min": 30,
+    # 量仓异动：单分钟放量 / 持仓量跳变
+    "flow_alert": True,
+    "flow_vol_ratio": 3.0,
+    "flow_vol_avg_min": 20,
+    "flow_position_pct": 0.3,
+    "flow_cooldown_min": 20,
+    # VWAP 与开盘区间
+    "vwap_alert": True,
+    "vwap_dev_pct": 0.2,
+    "vwap_ext_pct": 0.5,
+    "vwap_cooldown_min": 30,
+    "vwap_ext_cooldown_min": 60,
+    "open_range_min": 15,
     # 5 分钟斜率
     "m5_pct": 0.2,
     "m5_window_sec": 300,
@@ -165,18 +188,66 @@ def fetch_minute_bars(symbol: str, timeout: int = 10) -> list[tuple[datetime, fl
     if not m:
         raise ValueError("unexpected minline payload: %r" % raw[:120])
     data = json.loads(m.group(1))
-    out: list[tuple[datetime, float]] = []
+    out: list[tuple[datetime, float, float, float, float]] = []
     for row in data.get("minLine_1d") or []:
         try:
             if len(row) >= 10:
-                price = float(row[5])
+                price, vol, pos, avg = float(row[5]), float(row[6]), float(row[7]), float(row[8])
             else:
-                price = float(row[1])
+                price, vol, pos, avg = float(row[1]), float(row[2]), float(row[3]), float(row[4])
             ts = datetime.strptime(row[-1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
         except (TypeError, ValueError, IndexError):
             continue
-        out.append((ts, price))
+        out.append((ts, price, vol, pos, avg))
     return out
+
+
+def fetch_fx_minute(symbol: str, timeout: int = 10) -> list[tuple[datetime, float]]:
+    """取新浪外汇 5 分钟线，返回 [(北京时间, 收盘价)]。"""
+    req = urllib.request.Request(
+        FX_MINLINE_URL.format(sym=symbol),
+        headers={
+            "Referer": "https://finance.sina.com.cn/",
+            "User-Agent": "Mozilla/5.0 (a50-monitor)",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read().decode("gbk", "replace")
+    m = re.search(r"var t=\((.*)\);?\s*$", raw, re.S)
+    if not m:
+        raise ValueError("unexpected fx payload: %r" % raw[:120])
+    out: list[tuple[datetime, float]] = []
+    for row in json.loads(m.group(1)):
+        try:
+            ts = datetime.strptime(row["d"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
+            out.append((ts, float(row["c"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def ext_m5_change(asset: dict, now: datetime, timeout: int = 10) -> dict | None:
+    """外盘/汇率约 5 分钟涨跌幅；invert=True 时取反，使正数代表利好 A50。行情过旧返回 None。"""
+    sym = asset["symbol"]
+    if sym.startswith("fx_"):
+        bars = fetch_fx_minute(sym, timeout)
+    else:
+        bars = [(t, p) for t, p, *_ in fetch_minute_bars(sym, timeout)]
+    bars.sort(key=lambda x: x[0])
+    if len(bars) < 2:
+        return None
+    last_ts, last = bars[-1]
+    if (now - last_ts).total_seconds() > 20 * 60:
+        return None
+    ref = None
+    for ts, price in bars:
+        if ts <= last_ts - timedelta(minutes=5):
+            ref = (ts, price)
+    if ref is None or not ref[1]:
+        return None
+    raw = (last / ref[1] - 1.0) * 100.0
+    eff = -raw if asset.get("invert") else raw
+    return {"symbol": sym, "name": asset.get("name") or sym, "m5": eff, "raw": raw, "last": last}
 
 
 def parse_quote(payload: str) -> dict:
@@ -282,13 +353,27 @@ def find_ref(history: list[dict], target: datetime, tol_sec: float) -> dict | No
 
 def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: float,
            st: dict | None = None,
-           minute_bars: list[tuple[datetime, float]] | None = None) -> list[dict]:
+           minute_bars: list[tuple] | None = None,
+           ext: list[dict] | None = None) -> list[dict]:
     """返回本次触发的信号列表。每个信号：kind / title / detail / cooldown / dir。"""
     if age_min > float(cfg["stale_after_min"]):
         return []
 
     st = st or {}
     signals: list[dict] = []
+
+    # 分钟线统一成 (时间, 价格, 分钟成交量, 持仓量, 均价)
+    bars: list[tuple[datetime, float, float, float, float]] = []
+    for b in (minute_bars or []):
+        try:
+            bts = b[0]
+            price = float(b[1])
+            vol = float(b[2]) if len(b) > 2 else 0.0
+            pos = float(b[3]) if len(b) > 3 else 0.0
+            avg = float(b[4]) if len(b) > 4 else 0.0
+        except (TypeError, ValueError):
+            continue
+        bars.append((bts, price, vol, pos, avg))
 
     # 0) 当日累计涨跌幅档位（缓慢单边也能抓到；每档每天只报一次）
     done = set(st.get("day_tiers_done") or [])
@@ -326,7 +411,8 @@ def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: floa
                 series: list[tuple[datetime, float]] = [(prev["_ts"], prev["_pct"])]
                 used_bars = False
                 if minute_bars:
-                    for bts, price in minute_bars:
+                    for b in minute_bars:
+                        bts, price = b[0], float(b[1])
                         if bts <= prev["_ts"] or bts > now:
                             continue
                         used_bars = True
@@ -356,6 +442,130 @@ def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: floa
                         "detail": "涨跌幅由 %+.3f%% 转为 %+.3f%%，由红转绿（%s %s，现价 %.2f）"
                                   % (p0, p1, src, t1.strftime("%H:%M"), q["last"]),
                     })
+
+    # 1.5) 量仓异动：单分钟放量 / 持仓量跳变
+    if cfg.get("flow_alert") and bars:
+        n_avg = int(cfg.get("flow_vol_avg_min") or 20)
+        ratio = float(cfg.get("flow_vol_ratio") or 3.0)
+        win_from = prev["_ts"] if prev is not None else now - timedelta(minutes=5)
+        best = None
+        for idx in range(1, len(bars)):
+            b = bars[idx]
+            if b[0] <= win_from or b[0] > now or b[2] <= 0:
+                continue
+            hist = [x[2] for x in bars[max(0, idx - n_avg):idx] if x[2] > 0]
+            if len(hist) < 5:
+                continue
+            avgv = sum(hist) / len(hist)
+            if avgv <= 0:
+                continue
+            r = b[2] / avgv
+            if r >= ratio and (best is None or r > best[0]):
+                best = (r, b, avgv, bars[idx - 1][1])
+        if best is not None:
+            r, b, avgv, prev_price = best
+            signals.append({
+                "kind": "flow_vol", "dir": "up" if b[1] >= prev_price else "down",
+                "cooldown": cfg["flow_cooldown_min"],
+                "title": "放量异动 %.1f 倍" % r,
+                "detail": "%s 分钟成交 %.0f 手，是前 %d 分钟均量 %.0f 的 %.1f 倍（价格 %.2f）"
+                          % (b[0].strftime("%H:%M"), b[2], n_avg, avgv, r, b[1]),
+            })
+        pos_last = bars[-1][3]
+        pos_ref = None
+        for b in bars:
+            if b[0] <= now - timedelta(minutes=5):
+                pos_ref = b
+        if pos_last > 0 and pos_ref is not None and pos_ref[3] > 0:
+            chg = (pos_last / pos_ref[3] - 1.0) * 100.0
+            thr_pos = float(cfg.get("flow_position_pct") or 0.3)
+            if abs(chg) >= thr_pos:
+                signals.append({
+                    "kind": "flow_pos", "dir": "up" if chg > 0 else "down",
+                    "cooldown": cfg["flow_cooldown_min"],
+                    "title": "持仓量异动 %+.2f%%" % chg,
+                    "detail": "5 分钟持仓量由 %.0f 变为 %.0f（%+.2f%%）" % (pos_ref[3], pos_last, chg),
+                })
+
+    # 1.6) VWAP 与开盘区间
+    if cfg.get("vwap_alert") and bars:
+        session_start = bars[0][0]
+        for a, b in zip(bars, bars[1:]):
+            if (b[0] - a[0]).total_seconds() > 20 * 60:
+                session_start = b[0]
+        sess = [b for b in bars if b[0] >= session_start]
+        vwap = sess[-1][4] if sess else 0.0
+        if vwap <= 0 and sess:
+            tv = sum(b[2] for b in sess)
+            vwap = sum(b[1] * b[2] for b in sess) / tv if tv > 0 else 0.0
+        if sess and vwap > 0:
+            dev = (q["last"] / vwap - 1.0) * 100.0
+            orng = [b for b in sess
+                    if b[0] < session_start + timedelta(minutes=int(cfg.get("open_range_min") or 15))]
+            or_hi = max(b[1] for b in orng) if orng else None
+            or_lo = min(b[1] for b in orng) if orng else None
+            thr = float(cfg.get("vwap_dev_pct") or 0.2)
+            if or_hi is not None:
+                if dev >= thr and q["last"] > or_hi:
+                    signals.append({
+                        "kind": "vwap_break_up", "dir": "up", "cooldown": cfg["vwap_cooldown_min"],
+                        "title": "站上 VWAP 并突破开盘区间",
+                        "detail": "现价 %.2f，VWAP %.2f（%+.2f%%），开盘 %d 分钟上沿 %.2f"
+                                  % (q["last"], vwap, dev, int(cfg.get("open_range_min") or 15), or_hi),
+                    })
+                elif dev <= -thr and q["last"] < or_lo:
+                    signals.append({
+                        "kind": "vwap_break_down", "dir": "down", "cooldown": cfg["vwap_cooldown_min"],
+                        "title": "跌破 VWAP 并跌破开盘区间",
+                        "detail": "现价 %.2f，VWAP %.2f（%+.2f%%），开盘 %d 分钟下沿 %.2f"
+                                  % (q["last"], vwap, dev, int(cfg.get("open_range_min") or 15), or_lo),
+                    })
+            ext_thr = float(cfg.get("vwap_ext_pct") or 0.5)
+            if dev >= ext_thr:
+                signals.append({
+                    "kind": "vwap_ext_up", "dir": "up", "cooldown": cfg["vwap_ext_cooldown_min"],
+                    "title": "偏离 VWAP +%.2f%%" % dev,
+                    "detail": "现价 %.2f 高于 VWAP %.2f 达 %+.2f%%，短线偏热，可能回归"
+                              % (q["last"], vwap, dev),
+                })
+            elif dev <= -ext_thr:
+                signals.append({
+                    "kind": "vwap_ext_down", "dir": "down", "cooldown": cfg["vwap_ext_cooldown_min"],
+                    "title": "偏离 VWAP %.2f%%" % dev,
+                    "detail": "现价 %.2f 低于 VWAP %.2f 达 %+.2f%%，短线偏冷，可能回归"
+                              % (q["last"], vwap, dev),
+                })
+
+    # 1.7) 外盘先行：纳指期货 / 离岸人民币急动而 A50 未跟上
+    if cfg.get("ext_lead") and ext:
+        ref5 = find_ref(history, now - timedelta(minutes=5), 180.0)
+        if ref5 is not None and ref5["_last"]:
+            a50_m5 = (q["last"] / ref5["_last"] - 1.0) * 100.0
+            follow = float(cfg.get("ext_follow_pct") or 0.05)
+            ups, downs = [], []
+            for asset in ext:
+                if not asset:
+                    continue
+                mv = float(asset.get("m5") or 0.0)
+                thr = float(asset.get("m5_pct") or 0.0)
+                if thr <= 0:
+                    continue
+                if mv >= thr and a50_m5 < follow:
+                    ups.append((asset, mv))
+                elif mv <= -thr and a50_m5 > -follow:
+                    downs.append((asset, mv))
+            for label, items, kind, title in (
+                    ("up", ups, "ext_lead_up", "外盘先行：可能补涨"),
+                    ("down", downs, "ext_lead_down", "外盘先行：可能补跌")):
+                if not items:
+                    continue
+                detail = "；".join("%s 5 分钟 %+.2f%%" % (a.get("name") or a.get("symbol"), mv)
+                                   for a, mv in items)
+                detail += "；A50 同期 %+.2f%%，可能%s" % (a50_m5, "补涨" if label == "up" else "补跌")
+                signals.append({
+                    "kind": kind, "dir": label, "cooldown": cfg["ext_cooldown_min"],
+                    "title": title, "detail": detail,
+                })
 
     # 2) 5 分钟斜率
     if cfg.get("m5_pct"):
@@ -470,6 +680,12 @@ def rules_text(cfg: dict) -> str:
         parts.append("翻红/翻绿变号")
     if cfg.get("m5_pct"):
         parts.append("5分钟≥%.2f%%" % float(cfg["m5_pct"]))
+    if cfg.get("ext_lead"):
+        parts.append("外盘先行")
+    if cfg.get("flow_alert"):
+        parts.append("放量/持仓异动")
+    if cfg.get("vwap_alert"):
+        parts.append("VWAP/开盘区间")
     for w in (cfg.get("windows") or []):
         parts.append("%d分钟≥%.2f%%" % (int(float(w["seconds"]) // 60), float(w["pct"])))
     tiers = cfg.get("day_tiers") or []
@@ -702,13 +918,27 @@ def sample_once(cfg: dict, dry_run: bool = False) -> dict:
 
     st = load_state(cfg["state_path"])
     bars = None
-    if not stale and cfg.get("flip_alert") and cfg.get("flip_minute_bars", True):
+    need_bars = ((cfg.get("flip_alert") and cfg.get("flip_minute_bars", True))
+                 or cfg.get("flow_alert") or cfg.get("vwap_alert"))
+    if not stale and need_bars:
         try:
             bars = fetch_minute_bars(cfg["symbol"])
         except Exception as e:  # noqa: BLE001
-            log("分钟线获取失败，翻红翻绿退回采样点比较：%s" % e)
+            log("分钟线获取失败，翻红翻绿/量仓/VWAP 退回：%s" % e)
             bars = None
-    signals = [] if stale else detect(q, cfg, now, history, age, st, bars)
+    ext = None
+    if not stale and cfg.get("ext_lead"):
+        ext = []
+        for asset in (cfg.get("ext_assets") or []):
+            try:
+                r = ext_m5_change(asset, now)
+            except Exception as e:  # noqa: BLE001
+                log("外盘 %s 取数失败：%s" % (asset.get("name") or asset.get("symbol"), e))
+                r = None
+            if r:
+                r["m5_pct"] = float(asset.get("m5_pct") or 0.0)
+                ext.append(r)
+    signals = [] if stale else detect(q, cfg, now, history, age, st, bars, ext)
     kept, dropped = ([], []) if stale else gate(signals, st, cfg, now, channels)
 
     append_csv(cfg["csv_path"], {
