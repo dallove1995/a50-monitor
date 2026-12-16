@@ -32,6 +32,7 @@ import base64
 import csv
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -42,6 +43,8 @@ from datetime import datetime, timedelta, timezone
 
 TZ = timezone(timedelta(hours=8))  # 北京时间
 SINA_URL = "https://hq.sinajs.cn/list={symbol}"
+MINLINE_URL = ("https://stock.finance.sina.com.cn/futures/api/jsonp.php/var%20t=/"
+                "GlobalFuturesService.getGlobalFuturesMinLine?symbol={sym}")
 SERVERCHAN_URL = "https://sctapi.ftqq.com/{key}.send"
 WECOM_URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
 WECOM_LIMIT_BYTES = 4000  # 企业微信 markdown 上限 4096 字节，留余量
@@ -70,6 +73,8 @@ DEFAULTS = {
     # 翻红 / 翻绿
     "flip_alert": True,
     "flip_cooldown_min": 5,
+    # 用分钟线补抓两次采样之间的短暂翻红/翻绿（失败时自动退回采样点比较）
+    "flip_minute_bars": True,
     # 5 分钟斜率
     "m5_pct": 0.2,
     "m5_window_sec": 300,
@@ -142,6 +147,36 @@ def fetch_quote(symbol: str, retries: int = 3) -> str:
         if i < retries - 1:
             time.sleep(2 * (i + 1))
     raise RuntimeError("fetch failed: %s" % last_err)
+
+
+def fetch_minute_bars(symbol: str, timeout: int = 10) -> list[tuple[datetime, float]]:
+    """取新浪分钟线，返回 [(北京时间, 价格)]。失败抛异常，由调用方降级。"""
+    sym = symbol.split("_")[-1]
+    req = urllib.request.Request(
+        MINLINE_URL.format(sym=sym),
+        headers={
+            "Referer": "https://finance.sina.com.cn/",
+            "User-Agent": "Mozilla/5.0 (a50-monitor)",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read().decode("gbk", "replace")
+    m = re.search(r"var t=\((.*)\);?\s*$", raw, re.S)
+    if not m:
+        raise ValueError("unexpected minline payload: %r" % raw[:120])
+    data = json.loads(m.group(1))
+    out: list[tuple[datetime, float]] = []
+    for row in data.get("minLine_1d") or []:
+        try:
+            if len(row) >= 10:
+                price = float(row[5])
+            else:
+                price = float(row[1])
+            ts = datetime.strptime(row[-1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
+        except (TypeError, ValueError, IndexError):
+            continue
+        out.append((ts, price))
+    return out
 
 
 def parse_quote(payload: str) -> dict:
@@ -246,7 +281,8 @@ def find_ref(history: list[dict], target: datetime, tol_sec: float) -> dict | No
 
 
 def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: float,
-           st: dict | None = None) -> list[dict]:
+           st: dict | None = None,
+           minute_bars: list[tuple[datetime, float]] | None = None) -> list[dict]:
     """返回本次触发的信号列表。每个信号：kind / title / detail / cooldown / dir。"""
     if age_min > float(cfg["stale_after_min"]):
         return []
@@ -286,16 +322,39 @@ def detect(q: dict, cfg: dict, now: datetime, history: list[dict], age_min: floa
             if not same_settle:
                 log("昨结已变化（换交易日），跳过翻红/翻绿比较")
             else:
-                before, cur = prev["_pct"], q["pct"]
-                if before <= 0 < cur:
+                # 把上一个采样点到现在之间的分钟线接进来，捕捉两次采样之间的短暂翻色
+                series: list[tuple[datetime, float]] = [(prev["_ts"], prev["_pct"])]
+                used_bars = False
+                if minute_bars:
+                    for bts, price in minute_bars:
+                        if bts <= prev["_ts"] or bts > now:
+                            continue
+                        used_bars = True
+                        series.append((bts, (price / q["prev_settle"] - 1.0) * 100.0 if q["prev_settle"] else 0.0))
+                if not used_bars:
+                    series.append((now, q["pct"]))
+                last_ev: dict[str, tuple[datetime, float, float]] = {}
+                for (_, p0), (t1, p1) in zip(series, series[1:]):
+                    if p0 <= 0 < p1:
+                        last_ev["up"] = (t1, p0, p1)
+                    elif p0 >= 0 > p1:
+                        last_ev["down"] = (t1, p0, p1)
+                src = "分钟线" if used_bars else "采样点"
+                if "up" in last_ev:
+                    t1, p0, p1 = last_ev["up"]
                     signals.append({
                         "kind": "flip_up", "dir": "up", "cooldown": cfg["flip_cooldown_min"],
-                        "title": "翻红", "detail": "涨跌幅由 %+.2f%% 转为 %+.2f%%，由绿转红" % (before, cur),
+                        "title": "翻红",
+                        "detail": "涨跌幅由 %+.3f%% 转为 %+.3f%%，由绿转红（%s %s，现价 %.2f）"
+                                  % (p0, p1, src, t1.strftime("%H:%M"), q["last"]),
                     })
-                elif before >= 0 > cur:
+                if "down" in last_ev:
+                    t1, p0, p1 = last_ev["down"]
                     signals.append({
                         "kind": "flip_down", "dir": "down", "cooldown": cfg["flip_cooldown_min"],
-                        "title": "翻绿", "detail": "涨跌幅由 %+.2f%% 转为 %+.2f%%，由红转绿" % (before, cur),
+                        "title": "翻绿",
+                        "detail": "涨跌幅由 %+.3f%% 转为 %+.3f%%，由红转绿（%s %s，现价 %.2f）"
+                                  % (p0, p1, src, t1.strftime("%H:%M"), q["last"]),
                     })
 
     # 2) 5 分钟斜率
@@ -642,7 +701,14 @@ def sample_once(cfg: dict, dry_run: bool = False) -> dict:
     channels = active_channels(cfg)
 
     st = load_state(cfg["state_path"])
-    signals = [] if stale else detect(q, cfg, now, history, age, st)
+    bars = None
+    if not stale and cfg.get("flip_alert") and cfg.get("flip_minute_bars", True):
+        try:
+            bars = fetch_minute_bars(cfg["symbol"])
+        except Exception as e:  # noqa: BLE001
+            log("分钟线获取失败，翻红翻绿退回采样点比较：%s" % e)
+            bars = None
+    signals = [] if stale else detect(q, cfg, now, history, age, st, bars)
     kept, dropped = ([], []) if stale else gate(signals, st, cfg, now, channels)
 
     append_csv(cfg["csv_path"], {
