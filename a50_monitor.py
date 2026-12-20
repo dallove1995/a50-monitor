@@ -140,7 +140,7 @@ DEFAULTS = {
     # 公告雷达（巨潮资讯网，沪深北全部公告）
     "announcement_alert": True,
     "announcement_max_items": 5,
-    "announcement_max_pushes_per_hour": 2,
+    "announcement_max_pushes_per_hour": 0,   # 0=不限
     "ann_pos": ["回购", "增持", "中标", "预增", "预盈", "扭亏", "业绩增长", "签订", "重大合同",
                 "中标通知书", "获批", "批准", "注册", "分红", "派息", "涨价", "提价", "投产",
                 "战略合作", "收购", "股权激励", "员工持股", "回购股份", "增持计划", "业绩预增",
@@ -153,7 +153,8 @@ DEFAULTS = {
     "news_min_score": 2,
     "news_window_min": 90,
     "news_seen_days": 7,
-    "news_max_pushes_per_hour": 3,
+    "news_max_pushes_per_hour": 0,   # 0=不限（每轮扫描最多推 1 条合并消息）；要限流可填数字
+    "news_neutral_min_macro": 2,   # 中性「关注」要闻至少命中几个宏观重磅词（默认2，避免小新闻推送）
     "news_topics": [
         {"name": "半导体/芯片", "kw": ["半导体", "芯片", "晶圆", "光刻", "EDA", "集成电路", "存储芯片", "HBM", "先进封装", "中芯国际", "台积电"],
          "tickers": ["中芯国际(0981.HK)", "北方华创(002371)", "中微公司(688012)", "寒武纪(688256)", "芯片ETF(159995)"]},
@@ -187,6 +188,35 @@ DEFAULTS = {
          "tickers": ["中远海控(601919)", "航运/家电/纺织出口链"]},
         {"name": "宏观/政策", "kw": ["央行", "发改委", "财政部", "证监会", "政治局", "两会", "中央经济工作会议", "GDP", "CPI", "PPI", "PMI", "非农", "就业", "财政", "特别国债", "专项债"],
          "tickers": ["A50期货(CHA50CFD)", "沪深300ETF(510300)", "券商ETF(512000)"]},
+    ],
+    "news_core": [
+        "美联储", "federal reserve", "fomc", "鲍威尔", "powell", "欧洲央行", "ecb", "lagarde",
+        "日本央行", "boj", "bank of japan", "英国央行", "boe", "bank of england",
+        "央行", "降息", "降准", "加息", "利率决议", "议息", "monetary policy", "rate decision",
+        "interest rate", "interest rates", "lpr", "mlf", "逆回购",
+        "cpi", "ppi", "pce", "非农", "nonfarm", "payrolls", "gdp", "pmi", "通胀", "inflation",
+        "通缩", "失业率", "unemployment", "就业数据",
+        "关税", "tariff", "tariffs", "制裁", "sanctions", "出口管制", "export control", "export controls",
+        "实体清单", "entity list", "禁令", "反倾销", "贸易战",
+        "证监会", "政治局", "两会", "中央经济工作会议", "国务院", "发改委", "财政部", "商务部", "统计局",
+        "人民币", "离岸人民币", "汇率", "yuan", "renminbi", "rmb", "美元指数", "美债", "收益率",
+        "semiconductor", "semiconductors", "chip", "chips", "半导体", "芯片", "晶圆", "光刻",
+        "人工智能", "ai", "算力", "大模型", "gpu", "artificial intelligence",
+        "新能源", "光伏", "锂电", "储能", "电动车",
+        "房地产", "楼市", "housing", "property", "ipo", "印花税", "特别国债", "专项债", "减税", "降费",
+        "原油", "油价", "opec", "oil", "天然气", "黄金", "稀土", "rare earth", "rare earths",
+        "treasury", "yield", "data center", "deficit", "stimulus", "fiscal",
+    ],
+    "news_macro_core": [
+        "美联储", "federal reserve", "fomc", "鲍威尔", "powell", "欧洲央行", "ecb", "lagarde",
+        "日本央行", "boj", "英国央行", "boe", "央行", "降息", "降准", "加息", "利率决议", "议息",
+        "monetary policy", "rate decision", "interest rate", "interest rates", "lpr", "mlf", "cpi",
+        "ppi", "pce", "非农", "nonfarm", "payrolls", "gdp", "pmi", "通胀", "inflation", "失业率",
+        "unemployment", "关税", "tariff", "tariffs", "制裁", "sanctions", "出口管制", "export control",
+        "export controls", "实体清单", "entity list", "证监会", "政治局", "两会", "中央经济工作会议",
+        "国务院", "发改委", "财政部", "商务部", "统计局", "人民币", "yuan", "renminbi", "rmb",
+        "汇率", "美元指数", "美债", "treasury", "yield", "ipo", "印花税", "特别国债", "专项债",
+        "财政", "fiscal", "stimulus", "刺激", "opec", "油价", "原油", "oil",
     ],
     "news_pos": ["降息", "降准", "下调利率", "下调LPR", "宽松", "刺激", "提振", "利好", "超预期", "好于预期",
                  "高于预期", "回升", "增长", "上调评级", "上调目标价", "回购", "增持", "分红", "减税", "退税",
@@ -887,18 +917,23 @@ def classify_news(item: dict, cfg: dict) -> dict | None:
         if stk and stk not in tickers and len(tickers) < 8:
             tickers.append(stk)
     imp_t, imp_b = hits(imp_kw, title), hits(imp_kw, body)
+    core_t = hits(cfg.get("news_core") or [], title)
 
     if direction == 0:
-        # 中性：标题里同时有重要词和相关板块，才当「关注」要闻
-        if not (imp_t and topics):
+        # 中性：标题要同时含 ≥2 个宏观重磅词 + 板块 + 重要词，才当「关注」要闻
+        macro_t = hits(cfg.get("news_macro_core") or [], title)
+        if len(macro_t) < int(cfg.get("news_neutral_min_macro") or 2):
             return None
-        return {"direction": 0, "score": 2 + min(2, len(imp_t)),
+        if not (core_t and topics and imp_t):
+            return None
+        return {"direction": 0, "score": 4 * min(2, len(core_t)) + min(2, len(imp_t)),
                 "topics": topics[:4], "tickers": tickers[:6], "hits": imp_t[:3]}
 
-    # 有方向：标题里要有重要词或板块，才算跟股市直接相关（正文噪声词不再放行）
-    if not (topics or imp_t):
+    # 有方向：标题必须命中「重磅词」才算值得推（地缘小新闻等直接过滤）
+    if not core_t:
         return None
-    score = (2 if imp_t else 0) + (1 if topics else 0) + min(2, len(pos_t) + len(neg_t) + len(pos_b) + len(neg_b))
+    score = 8 * len(core_t) + 2 * min(3, len(pos_t) + len(neg_t) + len(pos_b) + len(neg_b)) \
+        + (1 if topics else 0) + (1 if imp_t else 0)
     shown = (pos_t + neg_t) or (pos_b if direction > 0 else neg_b)
     return {"direction": direction, "score": score,
             "topics": topics[:4], "tickers": tickers[:6], "hits": shown[:3]}
@@ -1792,10 +1827,10 @@ def sample_once(cfg: dict, dry_run: bool = False) -> dict:
                         hour_times.append(t)
                 except Exception:  # noqa: BLE001
                     pass
-            limit = int(cfg.get("news_max_pushes_per_hour") or 3)
+            limit = int(cfg.get("news_max_pushes_per_hour") or 0)
             if not channels:
                 log("有 %d 条新闻但无可用通道" % len(news))
-            elif len(hour_times) >= limit:
+            elif limit > 0 and len(hour_times) >= limit:
                 log("新闻推送已达每小时上限 %d 次，本轮先不发" % limit)
             elif push_news(cfg, news, channels, now, dry_run):
                 seen = st.setdefault("news_seen", {})
@@ -1820,10 +1855,10 @@ def sample_once(cfg: dict, dry_run: bool = False) -> dict:
                         ann_times.append(t)
                 except Exception:  # noqa: BLE001
                     pass
-            limit = int(cfg.get("announcement_max_pushes_per_hour") or 2)
+            limit = int(cfg.get("announcement_max_pushes_per_hour") or 0)
             if not channels:
                 log("有 %d 条公告但无可用通道" % len(anns))
-            elif len(ann_times) >= limit:
+            elif limit > 0 and len(ann_times) >= limit:
                 log("公告推送已达每小时上限 %d 次，本轮先不发" % limit)
             elif push_news(cfg, anns, channels, now, dry_run, header="公告雷达"):
                 seen = st.setdefault("ann_seen", {})
