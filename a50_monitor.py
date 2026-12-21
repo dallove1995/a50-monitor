@@ -132,13 +132,13 @@ DEFAULTS = {
     "vwap_ext_cooldown_min": 60,
     "open_range_min": 15,
     # 新闻快讯：每轮采样顺带扫一遍，只推「利多/利空 + 对股市有直接影响」的
-    "news_alert": True,
+    "news_alert": False,   # 已暂停；要恢复改成 True（需重新上传脚本）
     # 默认一手官方源；新浪/东方财富等二线源可选加回 "sina"/"eastmoney"
     "news_sources": ["fed", "fedmp", "ecb", "boj", "boe", "sec", "pbc", "csrc", "stats",
                      "sina", "eastmoney", "cls", "jin10", "10jqka", "yicai"],
     "news_custom_rss": [],
     # 公告雷达（巨潮资讯网，沪深北全部公告）
-    "announcement_alert": True,
+    "announcement_alert": False,   # 已暂停；要恢复改成 True（需重新上传脚本）
     "announcement_max_items": 5,
     "announcement_max_pushes_per_hour": 0,   # 0=不限
     "ann_pos": ["回购", "增持", "中标", "预增", "预盈", "扭亏", "业绩增长", "签订", "重大合同",
