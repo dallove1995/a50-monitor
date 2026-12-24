@@ -339,6 +339,7 @@ def load_config(path: str) -> dict:
     if "max_push_per_day" in cfg and "serverchan_max_per_day" not in cfg:
         cfg["serverchan_max_per_day"] = cfg["max_push_per_day"]
     cfg["wecom_key"] = os.environ.get("WECOM_KEY") or cfg.get("wecom_key", "")
+    cfg["wecom_webhook"] = os.environ.get("WECOM_WEBHOOK") or cfg.get("wecom_webhook", "")
     cfg["sc_key"] = os.environ.get("SCKEY") or cfg.get("sc_key", "")
     cfg["wechat_bot_token"] = (os.environ.get("WECHAT_BOT_TOKEN") or cfg.get("wechat_bot_token", "")).strip()
     cfg["wechat_to_user"] = (os.environ.get("WECHAT_TO_USER") or cfg.get("wechat_to_user", "")).strip()
@@ -1535,6 +1536,31 @@ def rules_text(cfg: dict) -> str:
     return "规则：" + "、".join(parts) if parts else "规则：未启用"
 
 
+def netshort_latest_line(cfg: dict) -> str:
+    """读取 data/netshort.csv 的最新一行，生成“净空单背景”短句；没有数据返回空串。"""
+    path = cfg.get("netshort_csv", "data/netshort.csv")
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        if not rows:
+            return ""
+        r = rows[-1]
+        total = int(float(r.get("total_netshort") or 0))
+        if total <= 0:
+            return ""
+        if total < 80000:
+            zone = "低于8万·最好区"
+        elif total < 90000:
+            zone = "低于9万·考虑区"
+        elif total > 130000:
+            zone = "高于13万·见顶区"
+        else:
+            zone = "9-13万·中间区"
+        return "净空单 %.2f 万手（%s，%s）" % (total / 10000, zone, r.get("date", ""))
+    except Exception:
+        return ""
+
+
 def format_bodies(signals: list[dict], q: dict, cfg: dict) -> tuple[str, str, str]:
     """返回 (标题, Server酱正文, 企业微信markdown正文)。"""
     head = signals[0]["title"] if len(signals) == 1 else "%s 等 %d 项触发" % (signals[0]["title"], len(signals))
@@ -1543,6 +1569,7 @@ def format_bodies(signals: list[dict], q: dict, cfg: dict) -> tuple[str, str, st
     def color(sig: dict, text: str) -> str:
         return '<font color="%s">%s</font>' % ("warning" if sig["dir"] == "up" else "info", text)
 
+    ns_line = netshort_latest_line(cfg)
     lines = [
         "**最新价**：%.2f （%+.2f%%）" % (q["last"], q["pct"]),
         "**行情时间**：%s %s" % (q["quote_date"], q["quote_time"]),
@@ -1557,6 +1584,10 @@ def format_bodies(signals: list[dict], q: dict, cfg: dict) -> tuple[str, str, st
         "- 今开 / 昨结：%.2f / %.2f" % (q["open"], q["prev_settle"]),
         "- 持仓 / 成交：%.0f / %.0f" % (q["position"], q["volume"]),
         "",
+    ]
+    if ns_line:
+        lines += ["**净空单背景**：%s" % ns_line, ""]
+    lines += [
         rules_text(cfg),
         "数据源：新浪外盘期货 hf_CHA50CFD",
     ]
@@ -1578,8 +1609,10 @@ def format_bodies(signals: list[dict], q: dict, cfg: dict) -> tuple[str, str, st
         "最高/最低 %.2f / %.2f　今开/昨结 %.2f / %.2f" % (q["high"], q["low"], q["open"], q["prev_settle"]),
         "持仓 %.0f　成交 %.0f" % (q["position"], q["volume"]),
         "",
-        rules_text(cfg),
     ]
+    if ns_line:
+        w_lines += ["**净空单背景**：%s" % ns_line, ""]
+    w_lines += [rules_text(cfg)]
     w_body = "\n".join(w_lines)
     if len(w_body.encode("utf-8")) > WECOM_LIMIT_BYTES:
         tail = "\n…（内容过长已截断）"
