@@ -1,0 +1,39 @@
+name: netshort-evening
+
+# 交易日 17:40（北京时间）盘后：抓取中金所前20名持仓，汇总主要玩家净空单并和 A50 一起推送
+on:
+  schedule:
+    - cron: "40 9 * * 1-5"   # 09:40 UTC = 17:40 Asia/Shanghai
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "evening=盘后报告 test=发测试消息"
+        default: evening
+        type: choice
+        options: [evening, test]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: a50-monitor
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: 盘后净空单报告
+        env:
+          WECOM_KEY: ${{ secrets.WECOM_KEY }}
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          SCKEY: ${{ secrets.SCKEY }}
+          WECHAT_BOT_TOKEN: ${{ secrets.WECHAT_BOT_TOKEN }}
+          WECHAT_TO_USER: ${{ secrets.WECHAT_TO_USER }}
+          RUN_MODE: ${{ github.event.inputs.mode || 'evening' }}
+        run: python3 netshort_report.py --mode "$RUN_MODE"
+      - name: 保存历史数据
+        if: ${{ github.event.inputs.mode != 'test' }}
+        run: 'mkdir -p data; git config user.name "a50-bot"; git config user.email "a50-bot@users.noreply.github.com"; git add -A data; if git diff --cached --quiet; then echo "没有新数据"; else git commit -m "netshort $(date -u +%Y-%m-%dT%H%MZ)"; git push || echo "::warning::推送失败，请检查 Workflow permissions 是否设为 Read and write"; fi'
